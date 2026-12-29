@@ -34,8 +34,29 @@ let isAgentInView = false
 // response: its display name, and the window that compaction leaves it.
 let measured = { key: '', model: '', window: 0 }
 
+// Records: ~/.claude/session-wt/<session id>[.<agent id>] each hold the root of
+// the linked git worktree that a tool call of the session, or of that agent,
+// named last. Sessions start in the main checkout and work in worktrees, which
+// Claude Code's cwd never follows. A path in the main checkout clears nothing.
+
 // Ids that may stand in a record's file name.
 const ID = /^[A-Za-z0-9_-]+$/
+// The tools whose input names paths, and the fields that hold them.
+const TRACKED = ['Bash', 'PowerShell', 'Read', 'Edit', 'Write', 'NotebookEdit', 'Grep', 'Glob']
+const PATH_FIELDS = ['file_path', 'path', 'notebook_path', 'pattern', 'command']
+// How much of one call's input is searched.
+const INPUT_MAX = 16384
+const TOKENS_MAX = 2000
+const RECORD_MAX_AGE_MS = 15 * 24 * 3600 * 1000
+// How long one call's search for its worktree may take, and then the writing of
+// its records: together the 10 s that the hook this replaces had.
+const SEARCH_MS = 8000
+const WRITE_MS = 2000
+// The records being written, one call after another, so the last one named wins.
+let tracking: Promise<unknown> = Promise.resolve()
+// The files written but not yet moved into place, each under a name of its own.
+const unplaced = new Set<string>()
+let writes = 0
 
 // Lengths and cuts count characters, not UTF-16 units.
 const len = (text: string) => [...text].length
@@ -115,8 +136,9 @@ async function describe($: EngineInterface, dir: string): Promise<{ repo: string
 }
 
 /**
- * `path` in the one form paths are compared and opened in. On Windows the
- * records hold Git Bash's /c/x where the engine gives C:\x: both become C:/x.
+ * `path` in the one form paths are compared, opened and recorded in. On Windows
+ * the engine gives C:\x, and a record that the script before this mod wrote
+ * holds Git Bash's /c/x: both become C:/x.
  */
 function norm(path: string, isWindows: boolean): string {
   if (!isWindows) return path
@@ -126,17 +148,136 @@ function norm(path: string, isWindows: boolean): string {
 const homeOf = async ($: EngineInterface, isWindows: boolean) =>
   norm((await $.env.get('HOME')) ?? (await $.env.get('USERPROFILE')) ?? '', isWindows)
 
+const recordsDir = (home: string) => `${home}/.claude/session-wt`
+
 /**
- * The worktree root in the record `key` of the statusline script's `track` hook
- * (~/.claude/session-wt/<session id>[.<agent id>]), '' where there is none or
- * the worktree has since been removed.
+ * The worktree root in the record `key`, '' where there is none or the worktree
+ * has since been removed.
  */
 async function recorded($: EngineInterface, key: string, isWindows: boolean): Promise<string> {
-  const text = await $.fs.read(`${await homeOf($, isWindows)}/.claude/session-wt/${key}`).catch(() => '')
+  const text = await $.fs.read(`${recordsDir(await homeOf($, isWindows))}/${key}`).catch(() => '')
   const root = norm(text.split('\n')[0] ?? '', isWindows)
   if (!root) return ''
   const git = await $.fs.stat(`${root}/.git`).catch(() => null)
   return git?.kind === 'file' ? root : ''
+}
+
+/**
+ * The absolute paths `text` names, in the form this OS opens. A command may give
+ * them in the other OS's form: C:\x is /mnt/c/x in WSL, where
+ * \\wsl.localhost\<this distro>\x is /x. On Windows only paths on a drive count:
+ * the engine opens no network path, and Git Bash's own /tmp or /home it cannot place.
+ */
+function pathsIn(text: string, home: string, isWindows: boolean, distro: string): string[] {
+  return text.slice(0, INPUT_MAX).split(/[ \t\r\n"'`;|&<>(){}]+/).slice(0, TOKENS_MAX)
+    .map(token => token.slice(token.lastIndexOf('=') + 1))
+    .filter(token => /^(~\/|[A-Za-z]:[\\/]|\\\\|\/)/.test(token))
+    .map(token => {
+      const isNetwork = /^[\\/]{2}/.test(token)
+      const path = token.replace(/[\\/]+/g, '/').replace(/^~(?=\/)/, () => home)
+      if (isWindows) return isNetwork ? '' : norm(path.replace(/^\/mnt(?=\/[a-z](\/|$))/, ''), true)
+      const share = isNetwork ? /^\/wsl(?:\.localhost|\$)\/([^/]+)(.*)$/.exec(path) : null
+      if (share && share[1] === distro) return share[2] ?? ''
+      return path.replace(/^([A-Za-z]):(?=\/)/, (_, drive) => `/mnt/${drive.toLowerCase()}`)
+    })
+    .filter(path => !isWindows || /^[A-Z]:/.test(path))
+}
+
+/**
+ * The root of the linked worktree holding `path`, '' for none: the nearest
+ * folder with a .git, where that is a file. `seen` keeps the answer for each
+ * folder passed. Looks no further once `isOver`.
+ */
+async function worktreeOf($: EngineInterface, path: string, seen: Map<string, string>, isOver: () => boolean): Promise<string> {
+  const passed: string[] = []
+  let root = ''
+  for (let dir = path.replace(/\/+$/, ''); dir && !isOver(); dir = dir.replace(/\/?[^/]*$/, '')) {
+    const known = seen.get(dir)
+    if (known !== undefined) {
+      root = known
+      break
+    }
+    passed.push(dir)
+    const git = await $.fs.stat(`${dir}/.git`).catch(() => null)
+    if (git?.kind === 'file') root = dir
+    if (git?.kind === 'file' || git?.kind === 'dir') break
+  }
+  for (const dir of passed) seen.set(dir, root)
+  return root
+}
+
+/**
+ * What `work` comes to, or undefined where it takes longer than `ms`. Nothing
+ * stops a call under way, so `work` asks `isOver` before it goes on to the next.
+ */
+async function within<T>($: EngineInterface, ms: number, work: (isOver: () => boolean) => Promise<T>): Promise<T | undefined> {
+  let over = false
+  let timer: { cancel: () => void } | undefined
+  const end = new Promise<undefined>(resolve => {
+    timer = $.clock.after(ms, () => {
+      over = true
+      resolve(undefined)
+    })
+  })
+  return Promise.race([work(() => over), end]).finally(() => timer?.cancel())
+}
+
+/** Writes `root` as the record `key`, unless it says so already. A new record clears out the old ones. */
+async function record($: EngineInterface, dir: string, key: string, root: string, isOver: () => boolean) {
+  const file = `${dir}/${key}`
+  const was = await $.fs.read(file).catch(() => null)
+  if (was?.split('\n')[0] === root) return
+  if (was === null) {
+    const now = await $.clock.now()
+    for (const entry of await $.fs.list(dir).catch(() => [])) {
+      if (isOver()) return
+      if (entry.kind === 'file' && now - entry.mtimeMs >= RECORD_MAX_AGE_MS) await $.fs.remove(`${dir}/${entry.name}`).catch(() => {})
+    }
+  }
+  if (isOver()) return
+  // Moved into place, so that no reader finds it half written. No id holds a "~".
+  const part = `${file}~${++writes}`
+  unplaced.add(part)
+  await $.fs.write(part, `${root}\n`)
+  if (isOver()) return
+  await $.fs.rename(part, file)
+  unplaced.delete(part)
+}
+
+/** The last worktree that a tool call's input names, and the folder its record goes in. */
+async function namedIn($: EngineInterface, input: unknown, isOver: () => boolean): Promise<{ dir: string; root: string } | undefined> {
+  const fields = (input ?? {}) as Record<string, unknown>
+  const text = PATH_FIELDS.map(field => fields[field]).filter(value => typeof value === 'string').join('\n')
+  const isWindows = (await $.session.info()).platform === 'windows'
+  const home = await homeOf($, isWindows)
+  const distro = (await $.env.get('WSL_DISTRO_NAME')) ?? ''
+  const seen = new Map<string, string>()
+  for (const path of pathsIn(text, home, isWindows, distro).reverse()) {
+    const root = await worktreeOf($, path, seen, isOver)
+    if (root) return { dir: recordsDir(home), root }
+  }
+  return undefined
+}
+
+/** Records the last worktree that a tool call's input names, for the session and for the agent that made it. */
+async function track($: EngineInterface, id: string, agentId: string | undefined, input: unknown) {
+  // The search starts at once; only the writing waits for the calls before.
+  const search = within($, SEARCH_MS, isOver => namedIn($, input, isOver)).catch(() => undefined)
+  await tracking
+  const named = await search
+  if (!named || !ID.test(id)) return
+  const { dir, root } = named
+  await within($, WRITE_MS, async isOver => {
+    // A move that an earlier call left unanswered must not land after this
+    // call's: without its file it does nothing.
+    for (const part of unplaced) {
+      await $.fs.remove(part).catch(() => {})
+      if (isOver()) return
+      unplaced.delete(part)
+    }
+    await record($, dir, id, root, isOver)
+    if (agentId !== undefined && ID.test(agentId) && !isOver()) await record($, dir, `${id}.${agentId}`, root, isOver)
+  })
 }
 
 /** Where the session works: its recorded worktree, else its own folder. */
@@ -249,6 +390,14 @@ export const register: Register = on => {
     const usage = step.usage
     if (usage) $.clock.after(0, () => count($, usage).catch(() => {}))
     return step
+  })
+
+  // Observes: the call's result goes on at once and the record is written behind
+  // it. A headless run's exit waits for the write.
+  on('classic.PostToolUse', { tool_name: TRACKED }, ($, e, next) => {
+    tracking = track($, e.session_id, e.agent_id, e.tool_input).catch(() => {})
+    $.session.waitUntil(tracking, { label: 'worktree record' })
+    return next(e)
   })
 
   // "Opus 5.6 with high effort": names the effort before the first request, and

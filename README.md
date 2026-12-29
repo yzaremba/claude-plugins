@@ -35,7 +35,9 @@ The first command refreshes the marketplace's copy of this repository; the secon
 
 After installing, remove the `statusLine` and `subagentStatusLine` entries from `settings.json`, in each one where a machine has two (WSL and Windows). Otherwise Claude Code keeps running the script, though the mod replaces what it draws.
 
-Keep the `PostToolUse` hook that runs the statusline script's `track` mode in `settings.json`. It records which worktree the session and each agent work in, in `~/.claude/session-wt`; the mod only reads those records. The script file itself has to stay where it is, because this hook runs it.
+The mod itself records which worktree the session and each agent work in: after each tool call that names a path in one, it writes the worktree's root to a file in `~/.claude/session-wt`.
+
+Up to 0.1.1 a `PostToolUse` hook in `settings.json` wrote those records, by running the statusline script's `track` mode. From 0.2.0 on neither is needed: update the mod, restart every open session, then remove that hook entry (in each `settings.json`) and the script file. On a machine with two installs (WSL and Windows), first update the mod and restart the sessions on both sides, and only then remove anything: WSL's script is a symlink to the Windows file, so removing that early breaks the side still on 0.1.1.
 
 ## Developing
 
