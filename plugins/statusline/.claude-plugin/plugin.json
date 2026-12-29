@@ -1,6 +1,6 @@
 {
   "name": "statusline",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "author": { "name": "yzaremba" },
   "license": "Apache-2.0",
   "description": "Main status line and agent rows with model, folder, tokens, context, age, prompt cache, repo and sprint",
