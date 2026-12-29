@@ -1,0 +1,7 @@
+{
+  "name": "statusline",
+  "version": "0.1.0",
+  "author": { "name": "yzaremba" },
+  "description": "Main status line and agent rows with model, folder, tokens, context, age, prompt cache, repo and sprint",
+  "types": "./types/index.d.ts"
+}

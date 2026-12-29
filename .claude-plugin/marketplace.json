@@ -1,0 +1,12 @@
+{
+  "name": "yzaremba",
+  "description": "Claude Code mods by yzaremba",
+  "owner": { "name": "yzaremba" },
+  "plugins": [
+    {
+      "name": "statusline",
+      "source": "./plugins/statusline",
+      "description": "Main status line and agent rows with model, folder, tokens, context, age, prompt cache, repo and sprint"
+    }
+  ]
+}
